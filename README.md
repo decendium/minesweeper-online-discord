@@ -21,6 +21,12 @@ turn on activity sharing in Discord under **User Settings > Activity Privacy**.
 
 To run it hidden every time Windows starts, use `autostart-on.cmd`. `autostart-off.cmd` undoes it.
 
+## If something breaks
+
+Open an [issue](https://github.com/decendium/minesweeper-online-discord/issues) and attach `bridge.log`,
+which is next to `start.cmd` (with autostart, it's in `%LOCALAPPDATA%\MinesweeperPresence`). It holds
+versions, errors and what the status said, but no game links and not your Windows user name.
+
 ## Is it cheating?
 
 It never clicks or gives hints. It only reads the timer, mine counter, difficulty, and cells you've

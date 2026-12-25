@@ -94,31 +94,34 @@ public static class PageReader
     static bool noGuessing;
     static int totalMines, nextCell;
     static DateTime searchedAt, changedAt;
-    static int extraSearches;
+    static int extraSearches, searched;
+
+    // Why the last Read came back empty or incomplete, for the log. "" when all is well.
+    public static string Status = "";
 
     public static bool HasPage(int processId) { return FindWidget(processId) != IntPtr.Zero; }
 
     // Returns null when the page can't be read right now (loading, or not a game window).
     public static GameView Read(int processId)
     {
+        Status = "";
         IntPtr widget = FindWidget(processId);
-        if (widget == IntPtr.Zero) return null;
+        if (widget == IntPtr.Zero) { Status = "the page window is gone"; return null; }
 
         object o;
-        if (AccessibleObjectFromWindow(widget, 0xFFFFFFFC, ref IID_IAccessible, out o) != 0) return null;
+        int hr = AccessibleObjectFromWindow(widget, 0xFFFFFFFC, ref IID_IAccessible, out o);
+        if (hr != 0) { Status = "the page window can't be opened, error 0x" + hr.ToString("X8"); return null; }
         var root = (IAccessible)o;
         string address = null;
         try { address = root.get_accValue(0); } catch { }
         if (string.IsNullOrEmpty(address))
         {
-            // Chromium builds its accessibility tree only for clients that behave like a
-            // screen reader: ask for object 1, then for a name, role and IAccessible2.
-            IntPtr ignored;
-            SendMessageTimeout(widget, 0x003D /* WM_GETOBJECT */, IntPtr.Zero, (IntPtr)1, 2, 500, out ignored);
-            try { root.get_accName(0); } catch { }
-            try { root.get_accRole(0); } catch { }
-            IntPtr ia2 = QueryIa2(root);
-            if (ia2 != IntPtr.Zero) { Attributes(ia2); Marshal.Release(ia2); }
+            object role = null;
+            try { role = root.get_accRole(0); } catch { }
+            Status = role is int && (int)role == 15 /* document */
+                ? "the game answered, but its page is empty"
+                : "the game's accessibility is off, role " + (role ?? "unknown");
+            Wake(processId, widget, root);
             return null;
         }
 
@@ -134,10 +137,10 @@ public static class PageReader
         // No board yet? Keep looking, but only now and then once the page has had time to load.
         double wait = (DateTime.UtcNow - changedAt).TotalSeconds < 8 ? 1.5 : 15;
         if (changed || (cells.Count == 0 && (DateTime.UtcNow - searchedAt).TotalSeconds > wait)) Search(root);
-        if (cells.Count == 0) return view;
+        if (cells.Count == 0) { Status = "no board among the page's " + searched + " elements"; return view; }
 
         // If the page swapped its elements out, find the new ones and try once more.
-        if (!Refresh(view)) { Search(root); if (cells.Count == 0 || !Refresh(view)) { Forget(); return null; } }
+        if (!Refresh(view)) { Search(root); if (cells.Count == 0 || !Refresh(view)) { Status = "the board changed while it was being read"; Forget(); return null; } }
 
         // Look again when the results panel doesn't fit the board: the game has just ended
         // and it isn't up yet, or a new game has started and the old one is still there.
@@ -146,12 +149,45 @@ public static class PageReader
         {
             extraSearches++;
             Search(root);
-            if (cells.Count == 0 || !Refresh(view)) { Forget(); return null; }
+            if (cells.Count == 0 || !Refresh(view)) { Status = "the board changed while it was being read"; Forget(); return null; }
         }
+        if (view.Seconds < 0) Status = "the clock can't be read";
+        if (view.Counter < 0) Status += (Status == "" ? "" : ", ") + "the mine counter can't be read";
         view.Level = level;
         view.NoGuessing = noGuessing;
         view.Result = result;
         return view;
+    }
+
+    // Chromium builds its accessibility tree only for clients that behave like a screen
+    // reader: ask for object 1, then for a name. Until it does, the page's window has no
+    // object of its own and Windows answers in its place, so Chromium never hears the
+    // question. The app's main window always answers for itself, so ask that one too.
+    // Ask for nothing else yet: IAccessible2 calls at this point can leave the page empty
+    // until the game is restarted.
+    static void Wake(int processId, IntPtr widget, IAccessible page)
+    {
+        IntPtr ignored;
+        SendMessageTimeout(widget, 0x003D /* WM_GETOBJECT */, IntPtr.Zero, (IntPtr)1, 2, 500, out ignored);
+        Name(page);
+
+        var windows = new List<IntPtr>();
+        EnumWindows((h, l) =>
+        {
+            int owner;
+            GetWindowThreadProcessId(h, out owner);
+            var name = new StringBuilder(64);
+            GetClassName(h, name, 64);
+            if (owner == processId && name.ToString().StartsWith("Chrome_WidgetWin_")) windows.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        foreach (var h in windows)
+        {
+            object o;
+            if (AccessibleObjectFromWindow(h, 0xFFFFFFFC, ref IID_IAccessible, out o) != 0) continue;
+            Name((IAccessible)o);
+            Marshal.ReleaseComObject(o);
+        }
     }
 
     // The window holding the page. Chromium keeps it inside the main window, but moves it
@@ -195,6 +231,7 @@ public static class PageReader
         searchedAt = DateTime.UtcNow;
         int budget = 15000;
         Walk(root, 0, ref budget);
+        searched = 15000 - Math.Max(budget, 0);
     }
 
     static void Walk(IAccessible node, int depth, ref int budget)

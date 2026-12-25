@@ -3,24 +3,76 @@ param(
     [string]$ClientId,            # Discord application ID (overrides config.json)
     [switch]$DryRun,              # print the status instead of sending it to Discord
     [switch]$Once,                # read the game once, then exit
-    [switch]$Background,          # running hidden: write messages to bridge.log instead
+    [switch]$Background,          # running hidden: only write to bridge.log
     [string]$PipeName,            # for testing; default is Discord's own pipe
     [switch]$LoadOnly             # for testing; define the functions and stop
 )
 $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
+$version = '1.0.2'
+
+# ---------- The log ----------
+
+# Everything goes to bridge.log, for people to send in when something breaks. So it must
+# never hold anything personal: no game links, and no Windows user name.
+$logPath = Join-Path $PSScriptRoot 'bridge.log'
+$logged = @{ screen = ''; file = '' }
+
+function Add-LogLine([string]$text) {
+    if ($env:USERPROFILE) { $text = $text -replace [regex]::Escape($env:USERPROFILE), '~' }
+    try { Add-Content $logPath ('{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $text) -Encoding UTF8 } catch { }
+}
+
+function Add-LogHeader {
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    Add-LogLine "---- Minesweeper Online on Discord $version ----"
+    Add-LogLine ("Windows $([Environment]::OSVersion.Version), PowerShell $($PSVersionTable.PSVersion), " +
+        "$([IntPtr]::Size * 8)-bit, administrator: $(if ($admin) { 'yes' } else { 'no' })")
+}
+
+# Repeats are skipped. Live stats change every second, so for those the file gets a
+# shorter text that only changes with the game.
+function Write-Log([string]$text, [string]$fileText = $text, [switch]$FileOnly) {
+    if (-not $FileOnly -and -not $Background -and $text -ne $logged.screen) {
+        $logged.screen = $text
+        Write-Host ('{0:HH:mm:ss}  {1}' -f (Get-Date), $text)
+    }
+    if ($fileText -eq $logged.file) { return }
+    $logged.file = $fileText
+    try {
+        # Start over at about 100 KB, so it never grows large.
+        if ((Test-Path $logPath) -and (Get-Item $logPath).Length -gt 100KB) { Remove-Item $logPath; Add-LogHeader }
+    } catch { }
+    Add-LogLine $fileText
+}
+
+function Format-Error($record) {
+    $e = $record.Exception.GetBaseException()
+    $where = if ($e.StackTrace -match 'at (PageReader\.\w+)') { $Matches[1] } else { "line $($record.InvocationInfo.ScriptLineNumber)" }
+    return "$($e.Message) [$($e.GetType().Name), $where]"
+}
+
+# Anything unexpected still ends up in the log before the script stops.
+trap {
+    if ($LoadOnly) { break }
+    Write-Log "Stopped by an error: $(Format-Error $_)"
+    exit 1
+}
+if (-not $LoadOnly) { Add-LogHeader }
+
+# ---------- Settings ----------
 
 $config = @{ clientId = ''; showGameLink = $false
              largeImage = 'https://minesweeper.online/img/world-of-minesweeper.png' }
 $configPath = Join-Path $PSScriptRoot 'config.json'
 if (Test-Path $configPath) {
-    $file = Get-Content $configPath -Raw | ConvertFrom-Json
+    $file = try { Get-Content $configPath -Raw | ConvertFrom-Json } catch { throw "config.json isn't valid: $($_.Exception.Message)" }
     foreach ($p in $file.PSObject.Properties) { $config[$p.Name] = $p.Value }
 }
 if ($ClientId) { $config.clientId = $ClientId }
 if (-not $DryRun -and -not $LoadOnly -and "$($config.clientId)" -notmatch '^\d{15,22}$') {
-    Write-Host 'No Discord application ID yet. Put it in config.json as "clientId" (see README.md),'
-    Write-Host 'or run with -DryRun to preview the status without Discord.'
+    Write-Log 'No Discord application ID. Put it in config.json as "clientId", or run with -DryRun to preview the status without Discord.'
     exit 1
 }
 
@@ -222,6 +274,7 @@ function Connect-Discord {
         $pipe.Connect(2000)
         Send-Frame $pipe 0 (@{ v = 1; client_id = "$($config.clientId)" } | ConvertTo-Json -Compress)
         $null = Receive-Frame $pipe
+        Write-Log "Connected to Discord ($name)" -FileOnly
         return $pipe
     } catch { $pipe.Dispose(); throw }
 }
@@ -250,35 +303,29 @@ if ($LoadOnly) { return }
 $mutex = New-Object Threading.Mutex($false, 'MinesweeperPresenceBridge')
 if (-not $DryRun -and -not $PipeName) {
     $mine = try { $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $true }
-    if (-not $mine) { Write-Host 'The bridge is already running.'; exit 1 }
+    if (-not $mine) { Write-Log 'The bridge is already running.'; exit 1 }
 }
 
 $pipe = $null; $sentKey = ''; $sentEvent = ''; $sentAt = 0; $retryAt = 0
-$lastLog = ''; $misses = 0; $activity = $null
+$misses = 0; $activity = $null; $knownGame = 0; $knownStatus = ''
 
-function Write-Log([string]$text) {
-    if ($text -eq $script:lastLog) { return }
-    $script:lastLog = $text
-    if (-not $Background) { Write-Host ('{0:HH:mm:ss}  {1}' -f (Get-Date), $text); return }
-    try {
-        $log = Join-Path $PSScriptRoot 'bridge.log'
-        # Start over at about 100 KB, so it never grows large.
-        if ((Test-Path $log) -and (Get-Item $log).Length -gt 100KB) { Remove-Item $log }
-        Add-Content $log ('{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $text) -Encoding UTF8
-    } catch { }
-}
 function Close-Pipe { if ($script:pipe) { $script:pipe.Dispose(); $script:pipe = $null } }
 
 Write-Host 'Minesweeper Online -> Discord. Press Ctrl+C to stop.'
 try {
     while ($true) {
         $now = Get-NowMs
-        $game = Get-Process minesweeper-online-app -ErrorAction SilentlyContinue |
-            Where-Object { [PageReader]::HasPage($_.Id) } |
-            Select-Object -First 1
+        $running = @(Get-Process minesweeper-online-app -ErrorAction SilentlyContinue)
+        $game = $running | Where-Object { [PageReader]::HasPage($_.Id) } | Select-Object -First 1
 
         $view = $null
         if ($game) {
+            if ($game.Id -ne $knownGame) {
+                $knownGame = $game.Id
+                # Windows hides the file of a program that runs with more rights than we have.
+                $gameVersion = try { (Get-Item $game.Path).VersionInfo.FileVersion } catch { 'unknown, is it running as administrator?' }
+                Write-Log "Found Minesweeper Online (version $gameVersion)" -FileOnly
+            }
             if (-not $memory.sessionStart) { $memory.sessionStart = $now }
             try {
                 $view = [PageReader]::Read($game.Id)
@@ -287,7 +334,11 @@ try {
             } catch {
                 # One odd page must not stop the bridge.
                 $view = $null
-                Write-Log "Couldn't read the page: $($_.Exception.GetBaseException().Message)"
+                Write-Log "Couldn't read the page: $(Format-Error $_)"
+            }
+            if ([PageReader]::Status -ne $knownStatus) {
+                $knownStatus = [PageReader]::Status
+                Write-Log "Reading the game: $(if ($knownStatus) { $knownStatus } else { 'OK' })" -FileOnly
             }
         }
         if ($view) {
@@ -299,10 +350,15 @@ try {
         }
 
         $text = if ($activity) { (@($activity.details, $activity.state) | Where-Object { $_ }) -join '  /  ' }
-                elseif ($misses -lt 8) { '' } else { 'Waiting for Minesweeper Online' }
+                elseif ($misses -lt 8) { '' }
+                elseif ($game) { "Minesweeper Online is open, but its page can't be read yet. Click its window so nothing covers it. ($([PageReader]::Status))" }
+                elseif ($running) { 'Minesweeper Online is running, but it has no window to read.' }
+                else { 'Waiting for Minesweeper Online' }
+
+        $logText = if ($activity) { $activity.details } else { $text }
 
         if ($DryRun) {
-            if ($text) { Write-Log $text }
+            if ($text) { Write-Log $text $logText }
         } elseif (-not $activity) {
             Close-Pipe                                  # closing the pipe clears the status
             if ($text) { Write-Log $text }
@@ -317,12 +373,12 @@ try {
                     Send-Activity $pipe $activity $game.Id
                     $sentKey = $key; $sentEvent = $event; $sentAt = $now
                     $sends.Add($now)
-                    Write-Log $text
+                    Write-Log $text $logText
                 }
             } catch {
                 Close-Pipe
                 $retryAt = $now + 5000
-                Write-Log "Discord: $($_.Exception.GetBaseException().Message). Retrying."
+                Write-Log "Discord: $(Format-Error $_). Retrying."
             }
         }
 
