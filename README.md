@@ -1,6 +1,7 @@
 # Minesweeper Online on Discord
 
-Shows your live [Minesweeper Online](https://minesweeper.online) game on your Discord profile:
+Discord Rich Presence for the [Minesweeper Online](https://minesweeper.online) desktop app. Shows your
+live game on your profile:
 
     Difficulty: Expert
     12 of 99 bombs found | 2.44 3BV/s
